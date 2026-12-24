@@ -62,7 +62,7 @@ def run_login_tg(driver) -> bool:
             Condition.CLICKABLE,
             wait,
             LoginSelectors.LOGIN_BUTTON),
-        retries=0
+        retries=1
     )
 
     # Proceed with authentication

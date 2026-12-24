@@ -31,7 +31,9 @@ def run_once(cookie_file) -> RunResult:
             driver.quit()
             return RunResult(False, f"{cookie_file}: {error}")
     else:
-        run_login_tg(driver)
+        if not run_login_tg(driver):
+            driver.quit()
+            return RunResult(False, f"{cookie_file}: Failed to log in via Telegram")
         save_cookies(driver, cookie_file)
     driver.refresh()
 
