@@ -1,7 +1,11 @@
+from collections import Counter
+from dataclasses import replace
+
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support.ui import WebDriverWait
 
-from src.logger import prsuccess
+from src.logger import prsuccess, prwarn
 from src.config import CONFIG
 from src.models import Balance, InventoryItem, Profile
 from src.common import random_sleep, get_swal, parse_num, \
@@ -16,80 +20,136 @@ def get_profile_balance(driver) -> Balance:
     if driver.current_url != PROFILE_URL:
         driver.get(PROFILE_URL)
 
-    gold = parse_num(wait_for(Condition.PRESENCE, wait, StateSelectors.GOLD))
-    coins = parse_num(wait_for(Condition.PRESENCE, wait, StateSelectors.COINS))
+    def amount(selector):
+        el = wait.until(Condition.VISIBLE(selector))
+        return int("".join(el.text.split()))
 
-    return Balance(gold=gold or 0, coins=coins or 0)
+    return Balance(gold=amount(StateSelectors.GOLD), coins=amount(StateSelectors.COINS))
 
-def sell_item(driver, i: InventoryItem, sell_button: WebElement | None) -> bool:
-    """Helper for selling items from user's inventory. """
-    # Check if can sell item
-    can_sell = False
-    if CONFIG.sell_inventory and sell_button is not None:
-        # is item in ignored items list
-        if (not any(ignored.lower() in i.name.lower() for ignored in IGNORE_ITEMS) or CONFIG.sell_ignored is True):
-            # Check for gold items
-            match i.currency_type:
-                case CurrencyType.GOLD:
-                    if CONFIG.sell_gold:
-                        if i.price <= CONFIG.sell_gold_price_threshold:
-                            can_sell = True
-                case CurrencyType.COIN:
-                    can_sell = True
+def _read_item(box: WebElement) -> InventoryItem:
+    """Read item from inventory and return its InventoryItem. """
+    name = parse_text(find(box, InventorySelectors.NAME))
+    price = parse_text(find(box, InventorySelectors.PRICE))
+    currency = parse_attr(find(box, InventorySelectors.CURRENCY_TYPE))
 
-    # Sell item
-    if can_sell:
-        click_el(driver, sell_button)
-        swal = get_swal(driver)
-        if swal.confirm_button:
-            prsuccess(f"Successfully sold {i.name} for {i.price} {i.currency_type}")
-            random_sleep(1)
-            swal.click_confirm()
-        # Cooldown after selling
-        random_sleep(2, 1)
-    return can_sell
+    # Handle partial price like '1 000'
+    digits = "".join(price.split()) if price else ""
+    return InventoryItem(
+        name=name or "",
+        image=parse_img(find(box, InventorySelectors.IMAGE)),
+        price=int(digits) if digits.isdecimal() else None,
+        currency_type=parse_currency(currency) if currency else CurrencyType.UNKNOWN,
+    )
 
-def get_profile_inventory(driver) -> list[InventoryItem]:
-    """Get user's inventory items. """
-    res = []
+def _can_sell(item: InventoryItem) -> bool:
+    """Check if this item can be sold according to rules. """
+    # Do not sell if selling is disabled in config.
+    # Do not sell items without a name or price.
+    if not CONFIG.sell_inventory or not item.name or item.price is None or item.price <= 0:
+        return False
+
+    # Do not sell ignored items
+    if not CONFIG.sell_ignored and any(word in item.name.lower() for word in IGNORE_ITEMS):
+        return False
+
+    # Do not sell gold items that are above the threshold
+    if item.currency_type is CurrencyType.GOLD:
+        return CONFIG.sell_gold and item.price <= CONFIG.sell_gold_price_threshold
+
+    # Sell other coin items
+    return item.currency_type is CurrencyType.COIN
+
+def _inventory_rows(driver) -> list[tuple[InventoryItem, WebElement]]:
+    """Get all inventory row elements from account inventory. """
     wait = WebDriverWait(driver, CONFIG.wait_timeout)
     if driver.current_url != PROFILE_URL:
         driver.get(PROFILE_URL)
 
+    # Load whole inventory
     wait_for(Condition.VISIBLE, wait, InventorySelectors.ITEM_BOX)
-    # Load all items
-    while True:
-        load_more = wait_for(Condition.VISIBLE, wait, InventorySelectors.LOAD_MORE_BUTTON)
-        if load_more:
-            click_el(driver, load_more)
-            random_sleep(1)
+    while more := wait_for(Condition.VISIBLE, wait, InventorySelectors.LOAD_MORE_BUTTON):
+        if not click_el(driver, more):
+            raise RuntimeError("Could not load the full inventory")
+        random_sleep(1)
+
+    # Collect inventory rows
+    return [(_read_item(box), box) for box in driver.find_elements(*InventorySelectors.ITEM_BOX)]
+
+def _sell(driver, item: InventoryItem, box: WebElement, button: WebElement) -> bool:
+    """Sell item from the inventory while checking if it can be sold. """
+    # Recycled rows can still be valid WebElements while showing a different item.
+    # Never retry a sale click on a cached element.
+    try:
+        # Check if item matches data that was passed and check if item can be sold
+        if _read_item(box) != item or not _can_sell(item):
+            return False
+
+        # Check if sell button still is valid and matches
+        if find(box, InventorySelectors.SELL_BUTTON) != button:
+            return False
+
+        # Don't retry sell button
+        button.click()
+        return get_swal(driver).click_confirm()
+    except WebDriverException as exc:
+        prwarn(f"Could not confirm sale of {item.name}: {exc}")
+        return False
+
+def _counts(rows):
+    """Count items from inventory rows. """
+    return Counter(
+        (item.name, item.price, item.currency_type)
+        for item, _ in rows
+    )
+
+def _read_and_sell(driver, *, sell: bool) -> tuple[Balance, list[InventoryItem]]:
+    """Read the wallet and inventory, optionally selling items. """
+    rows = _inventory_rows(driver)
+    balance = get_profile_balance(driver)
+    sold = []
+
+    while sell and CONFIG.sell_inventory:
+        # Find the first eligible item with a sell button in the current inventory
+        for item, box in rows:
+            if _can_sell(item) and (button := find(box, InventorySelectors.SELL_BUTTON)):
+                break
         else:
+            # Stop when there are no more items to sell
             break
 
-    # Snapshot all item data before selling to avoid stale references
-    for item in find(driver, InventorySelectors.ITEM_BOX, multiple=True):
-        # Get item info
-        name = parse_text(find(item, InventorySelectors.NAME))
-        if name is None:
-            continue
-        image = parse_img(find(item, InventorySelectors.IMAGE))
-        price = parse_num(find(item, InventorySelectors.PRICE))
-        currency_type = parse_currency(
-            parse_attr(find(item, InventorySelectors.CURRENCY_TYPE)))
+        # Calculate the expected inventory and wallet after selling one copy
+        assert item.price is not None  # Guaranteed by _can_sell.
+        expected = _counts(rows)
+        expected[item.name, item.price, item.currency_type] -= 1
+        wallet = replace(balance)
+        if item.currency_type is CurrencyType.GOLD:
+            wallet.gold += item.price
+        else:
+            wallet.coins += item.price
 
-        res.append(InventoryItem(
-            name=name,
-            image=image,
-            price=price,
-            currency_type=currency_type))
+        confirmed = _sell(driver, item, box, button)
+        random_sleep(2, 1)
 
-    # Sell items
-    item_boxes = find(driver, InventorySelectors.ITEM_BOX, multiple=True)
-    for i, item_data in enumerate(res):
-        sell_button = find(item_boxes[i], InventorySelectors.SELL_BUTTON) if i < len(item_boxes) else None
-        item_data.sold = sell_item(driver, item_data, sell_button)
+        # Reload even if confirmation failed. The server may have processed the sale.
+        driver.refresh()
+        rows = _inventory_rows(driver)
+        balance = get_profile_balance(driver)
 
-    return res
+        # Stop selling if confirmation failed or the wallet or inventory differs from what we expected
+        actual = _counts(rows)
+        if not confirmed or balance != wallet or actual != expected:
+            prwarn(f"Unverified sale of {item.name} for {item.price} {item.currency_type}. "
+                   f"Confirmed={confirmed}, expected {wallet}, got {balance}. "
+                   f"Missing={dict(expected - actual)}, unexpected={dict(actual - expected)}. "
+                   "Stopping auto-sell for this account.")
+            break
+
+        # Only record verified sales
+        sold.append(replace(item, sold=True))
+        prsuccess(f"Successfully sold {item.name} for {item.price} {item.currency_type}")
+
+    # Keep sold items for notifications. Inventory totals only include unsold items.
+    return balance, [item for item, _ in rows] + sold
 
 @handle_exceptions()
 def run_profile(driver, initial: bool = False) -> Profile | None:
@@ -111,14 +171,8 @@ def run_profile(driver, initial: bool = False) -> Profile | None:
         verified_el = find(box, ProfileSelectors.IS_VERIFIED)
         is_verified = "true" in parse_attr(verified_el) if verified_el else None
 
-        # Get other data, balance first if initial,
-        # otherwise inventory first
-        if initial:
-            balance = get_profile_balance(driver)
-            inventory = get_profile_inventory(driver)
-        else:
-            inventory = get_profile_inventory(driver)
-            balance = get_profile_balance(driver)
+        # Keep the opening wallet and inventory as one read-only baseline.
+        balance, inventory = _read_and_sell(driver, sell=not initial)
 
         return Profile(
             id=id,

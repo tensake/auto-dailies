@@ -207,8 +207,8 @@ class Notifications:
                     d += f"\n{r.reason}"
             d += "\n\n"
         d += (
-            f"Earned Coins: `{sum(i.p.balance.coins - i.ip.balance.coins for i in results if i.success)}`\n"
-            f"Earned Gold: `{sum(i.p.balance.gold - i.ip.balance.gold for i in results if i.success)}`\n"
+            f"Earned Coins: `{sum(i.all_coins - i.ip.balance.coins - i.ip.inventory_meta.all_coins for i in results if i.success)}`\n"
+            f"Earned Gold: `{sum(i.all_gold - i.ip.balance.gold - i.ip.inventory_meta.all_gold for i in results if i.success)}`\n"
             f"All Coins: `{sum(i.all_coins for i in results if i.success)}`\n"
             f"All Gold: `{sum(i.all_gold for i in results if i.success)}`\n\n"
         )

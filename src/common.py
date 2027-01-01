@@ -138,6 +138,8 @@ def parse_currency(el: WebElement | str | None) -> CurrencyType:
     tex = str(parse_text(el)).lower()
 
     words = [w for w in tex.split() if '-' not in w] # ignore mor-lg
+    if not words:
+        return CurrencyType.UNKNOWN
     tex = words[-1]
 
     if 'чайник' in tex or 'coin' in tex:
